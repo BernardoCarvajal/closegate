@@ -17,10 +17,11 @@ this object. No other write path exists.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal
 
 import ulid
+from closegate_policy.fx import FxRateAdapter, FxRateError
 
 from closegate_engine.config import EngineSettings, MatchingSpec
 from closegate_engine.domain.errors import PolicyViolation
@@ -37,6 +38,7 @@ from closegate_engine.domain.models import (
     MatchState,
     MatchType,
 )
+from closegate_engine.engine.matchers.base import reporting_adapter, reporting_amount
 from closegate_engine.engine.pipeline import run_pipeline
 from closegate_engine.engine.policy import (
     Action,
@@ -80,6 +82,7 @@ class ReconPassResult:
     auto_confirmed: list[Match]
     requires_approval: list[tuple[Match, PolicyClause]]
     exceptions: list[Entry]  # GL entries with no candidate match
+    fx_errors: dict[str, str] = field(default_factory=dict)
 
 
 # --- The service --------------------------------------------------------------
@@ -88,10 +91,36 @@ class ReconPassResult:
 class ReconciliationService:
     """Public mutation API. Constructed from settings + parsed spec."""
 
-    def __init__(self, settings: EngineSettings, spec: MatchingSpec):
+    def __init__(
+        self, settings: EngineSettings, spec: MatchingSpec, *, fx: FxRateAdapter | None = None
+    ):
         self.settings = settings
         self.spec = spec
         self.policy = Policy(spec)
+        self.fx = (
+            fx
+            if fx is not None
+            else reporting_adapter(settings.fixed_fx_eur_usd, settings.fx_adapter_name)
+        )
+
+    def reporting_amount(self, entry: Entry) -> Decimal:
+        return reporting_amount(entry, self.fx)
+
+    @staticmethod
+    def _flag_fx_error(cx: sqlite3.Connection, actor: Actor, entry_id: str, reason: str) -> None:
+        EntryRepo.set_state(cx, [entry_id], EntryState.EXCEPTION)
+        AuditRepo.write(
+            cx,
+            AuditEvent(
+                actor_id=actor.id,
+                event_type="ENTRY_FLAGGED",
+                entry_id=entry_id,
+                before_state=EntryState.UNMATCHED.value,
+                after_state=EntryState.EXCEPTION.value,
+                rationale=reason,
+                payload_json={"fx_error": True, "requires_human_approval": True},
+            ),
+        )
 
     # ---- Connection helper ---------------------------------------------------
 
@@ -198,7 +227,10 @@ class ReconciliationService:
                 gl = EntryRepo.list_by_side(cx, EntrySide.GL)
                 sl = EntryRepo.list_by_side(cx, EntrySide.SL)
 
-                proposals = run_pipeline(gl, sl, self.spec, self.settings.fixed_fx_eur_usd)
+                fx_errors: dict[str, str] = {}
+                proposals = run_pipeline(gl, sl, self.spec, fx=self.fx, fx_errors=fx_errors)
+                for entry_id, reason in fx_errors.items():
+                    self._flag_fx_error(cx, actor, entry_id, reason)
 
                 proposed: list[Match] = []
                 auto_confirmed: list[Match] = []
@@ -281,13 +313,11 @@ class ReconciliationService:
                             ),
                         )
 
-                # GLs still UNMATCHED after the pipeline ran are exceptions for *this pass*.
-                # We don't transition them to EXCEPTION here unless aging promotes them
-                # (handled by age_exceptions); they're returned for visibility.
+                # Include newly flagged FX exceptions alongside this pass's unmatched GLs.
                 still_unmatched = [
                     e
                     for e in EntryRepo.list_by_side(cx, EntrySide.GL)
-                    if e.state == EntryState.UNMATCHED
+                    if e.state == EntryState.UNMATCHED or e.entry_id in fx_errors
                 ]
 
                 return ReconPassResult(
@@ -295,6 +325,7 @@ class ReconciliationService:
                     auto_confirmed=auto_confirmed,
                     requires_approval=requires_approval,
                     exceptions=still_unmatched,
+                    fx_errors=fx_errors,
                 )
         finally:
             cx.close()
@@ -327,44 +358,56 @@ class ReconciliationService:
                         rule_source="system",
                     )
                 source = MatchSource.LLM if actor.kind == ActorKind.LLM else MatchSource.HUMAN
-                fx = self.settings.fixed_fx_eur_usd if gl.currency == "EUR" else Decimal(1)
-                amount_usd = gl.amount * fx
-                amount_diff = gl.amount - sum((s.amount for s in sls if s), Decimal(0))
-                proposal = MatchProposal(
-                    gl_entry_id=gl_entry_id,
-                    sl_entry_ids=sl_entry_ids,
-                    match_type=match_type,
-                    amount_usd=amount_usd,
-                    amount_diff=amount_diff.quantize(_FOUR_DP, rounding=ROUND_HALF_EVEN),
-                    confidence=None,
-                )
-                match = self._persist_proposal(cx, proposal, source=source, proposed_by=actor.id)
-                EntryRepo.set_state(cx, [gl_entry_id, *sl_entry_ids], EntryState.PROPOSED_MATCH)
-                AuditRepo.write(
-                    cx,
-                    AuditEvent(
-                        actor_id=actor.id,
-                        event_type="MATCH_PROPOSED",
-                        match_id=match.id,
-                        entry_id=gl_entry_id,
-                        after_state="PROPOSED_MATCH",
-                        rationale=rationale,
-                        payload_json={
-                            "match_type": match_type.value,
-                            "amount_usd": amount_usd,
-                            "sl_entry_ids": sl_entry_ids,
-                            "source": source.value,
-                        },
-                    ),
-                )
-                # LLM-source proposals always require human confirmation per override_policy.
-                requires = source == MatchSource.LLM
-                clause = (
-                    self.policy.clauses[PolicyReason.LLM_PROPOSAL_REQUIRES_HUMAN]
-                    if requires
-                    else None
-                )
-                return ProposeResult(match=match, requires_human_approval=requires, clause=clause)
+                try:
+                    amount_usd = self.reporting_amount(gl)
+                except FxRateError as exc:
+                    if gl.state != EntryState.UNMATCHED:
+                        raise
+                    self._flag_fx_error(cx, actor, gl.entry_id, str(exc))
+                    failure = exc
+                else:
+                    amount_diff = gl.amount - sum((s.amount for s in sls if s), Decimal(0))
+                    proposal = MatchProposal(
+                        gl_entry_id=gl_entry_id,
+                        sl_entry_ids=sl_entry_ids,
+                        match_type=match_type,
+                        amount_usd=amount_usd,
+                        amount_diff=amount_diff.quantize(_FOUR_DP, rounding=ROUND_HALF_EVEN),
+                        confidence=None,
+                    )
+                    match = self._persist_proposal(
+                        cx, proposal, source=source, proposed_by=actor.id
+                    )
+                    EntryRepo.set_state(cx, [gl_entry_id, *sl_entry_ids], EntryState.PROPOSED_MATCH)
+                    AuditRepo.write(
+                        cx,
+                        AuditEvent(
+                            actor_id=actor.id,
+                            event_type="MATCH_PROPOSED",
+                            match_id=match.id,
+                            entry_id=gl_entry_id,
+                            after_state="PROPOSED_MATCH",
+                            rationale=rationale,
+                            payload_json={
+                                "match_type": match_type.value,
+                                "amount_usd": amount_usd,
+                                "sl_entry_ids": sl_entry_ids,
+                                "source": source.value,
+                            },
+                        ),
+                    )
+                    # LLM-source proposals always require human confirmation per override_policy.
+                    requires = source == MatchSource.LLM
+                    clause = (
+                        self.policy.clauses[PolicyReason.LLM_PROPOSAL_REQUIRES_HUMAN]
+                        if requires
+                        else None
+                    )
+                    return ProposeResult(
+                        match=match, requires_human_approval=requires, clause=clause
+                    )
+            # Let the transaction commit the review flag before notifying the caller.
+            raise failure
         finally:
             cx.close()
 

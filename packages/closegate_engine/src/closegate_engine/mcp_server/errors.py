@@ -21,7 +21,9 @@ from typing import Any, Literal
 
 from mcp.types import CallToolResult, TextContent
 
-ErrorCode = Literal["not_found", "invalid_argument", "invalid_state", "sod_violation"]
+ErrorCode = Literal[
+    "not_found", "invalid_argument", "invalid_state", "sod_violation", "fx_rate_unavailable"
+]
 
 
 def tool_error(message: str, *, code: ErrorCode = "invalid_argument") -> CallToolResult:

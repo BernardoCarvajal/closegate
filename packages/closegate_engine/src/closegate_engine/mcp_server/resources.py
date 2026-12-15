@@ -90,9 +90,7 @@ def register_resources(app, service: ReconciliationService) -> None:
             exposure: Decimal = Decimal(0)
             for e in entries:
                 if e.side.value == "GL":
-                    exposure += (
-                        e.amount * settings.fixed_fx_eur_usd if e.currency == "EUR" else e.amount
-                    )
+                    exposure += service.reporting_amount(e)
             # Oldest open exceptions (UNMATCHED or EXCEPTION) on GL side.
             now = gate_now_utc()
             oldest = sorted(

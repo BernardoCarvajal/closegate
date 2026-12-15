@@ -11,7 +11,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
 
 from closegate_engine.config import MatchingSpec
 from closegate_engine.domain.models import Entry, MatchProposal, MatchType
-from closegate_engine.engine.matchers.base import to_usd
+from closegate_engine.engine.matchers.base import match_amount_usd
 
 _FOUR_DP = Decimal("0.0001")
 _HALF = Decimal("0.5")
@@ -29,6 +29,8 @@ class FuzzyMatcher:
         sl_entries: list[Entry],
         spec: MatchingSpec,
         fx_eur_usd: Decimal = Decimal("1.10"),
+        *,
+        usd_amounts: dict[str, Decimal] | None = None,
     ) -> list[MatchProposal]:
         sl_index: dict[tuple, list[Entry]] = {}
         for sl in sl_entries:
@@ -63,7 +65,7 @@ class FuzzyMatcher:
                         gl_entry_id=gl.entry_id,
                         sl_entry_ids=[sl.entry_id],
                         match_type=MatchType.FUZZY,
-                        amount_usd=to_usd(gl.amount, gl.currency, fx_eur_usd),
+                        amount_usd=match_amount_usd(gl, usd_amounts, fx_eur_usd),
                         amount_diff=(gl.amount - sl.amount).quantize(
                             _FOUR_DP, rounding=ROUND_HALF_EVEN
                         ),

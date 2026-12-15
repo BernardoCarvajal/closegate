@@ -56,6 +56,7 @@ All notable changes to closegate are documented here. The format follows [Keep a
 
 ### Fixed
 
+- Reconciliation, manual proposals and GL exposure use the entry's FX rate for USD reporting. Missing or stale rates flag the entry for human review. Exact matching respects currency precision (#46).
 - ECB conversions now use the latest publication on or before the requested date and reject gaps over four days by default (#47).
 - `ROUND_FAT_FINGER` explanations now show the entry's currency code and leave the materiality threshold unlabelled (#44).
 

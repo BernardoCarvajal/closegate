@@ -18,7 +18,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
 
 from closegate_engine.config import MatchingSpec
 from closegate_engine.domain.models import Entry, MatchProposal, MatchType
-from closegate_engine.engine.matchers.base import to_usd
+from closegate_engine.engine.matchers.base import match_amount_usd
 
 _FOUR_DP = Decimal("0.0001")
 _ONE = Decimal(1)
@@ -41,6 +41,8 @@ class MultiToOneMatcher:
         sl_entries: list[Entry],
         spec: MatchingSpec,
         fx_eur_usd: Decimal = Decimal("1.10"),
+        *,
+        usd_amounts: dict[str, Decimal] | None = None,
     ) -> list[MatchProposal]:
         groups: dict[tuple[str, str, str], list[Entry]] = {}
         for sl in sl_entries:
@@ -74,7 +76,7 @@ class MultiToOneMatcher:
                         gl_entry_id=gl.entry_id,
                         sl_entry_ids=[sl.entry_id for sl in available],
                         match_type=MatchType.MULTI_TO_ONE,
-                        amount_usd=to_usd(gl.amount, gl.currency, fx_eur_usd),
+                        amount_usd=match_amount_usd(gl, usd_amounts, fx_eur_usd),
                         amount_diff=diff.quantize(_FOUR_DP, rounding=ROUND_HALF_EVEN),
                         confidence=_ONE - (abs(diff) / max(tol, _TINY)) * _THREE_TENTHS,
                     )

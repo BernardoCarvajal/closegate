@@ -12,6 +12,7 @@ from __future__ import annotations
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Annotated, Any
 
+from closegate_policy.fx import FxRateError
 from closegate_policy.tiers import Tier, register_tool
 from pydantic import Field
 
@@ -214,7 +215,7 @@ def register_tools(app, service: ReconciliationService) -> None:
         """
         actor = resolve_actor(settings)
         result = service.run_recon_pass(actor)
-        return {
+        out: dict[str, Any] = {
             "matches_proposed": len(result.matches_proposed),
             "auto_confirmed": len(result.auto_confirmed),
             "requires_approval": len(result.requires_approval),
@@ -226,6 +227,10 @@ def register_tools(app, service: ReconciliationService) -> None:
                 f"{len(result.exceptions)} GLs unmatched."
             ),
         }
+        if result.fx_errors:
+            out["fx_errors"] = result.fx_errors
+            out["summary"] += f" FX errors requiring human review: {len(result.fx_errors)}."
+        return out
 
     @catalog_tool(app, "propose_match")
     def propose_match(
@@ -255,6 +260,8 @@ def register_tools(app, service: ReconciliationService) -> None:
                 actor=actor,
                 rationale=rationale,
             )
+        except FxRateError as exc:
+            return tool_error(str(exc), code="fx_rate_unavailable")
         except PolicyViolation as exc:
             return _violation_envelope(exc, actor_id=actor.id)
         out = {
@@ -503,9 +510,7 @@ def register_tools(app, service: ReconciliationService) -> None:
                 bucket["count"] += 1
                 # Exposure is GL-side amount in USD (engine FX). Decimal end-to-end.
                 if e.side.value == "GL":
-                    bucket["exposure_usd"] += (
-                        e.amount * settings.fixed_fx_eur_usd if e.currency == "EUR" else e.amount
-                    )
+                    bucket["exposure_usd"] += service.reporting_amount(e)
             scope = f"account {account_code}" if account_code else "all accounts"
             confirmed = by_state.get("CONFIRMED", {}).get("count", 0)
             proposed = by_state.get("PROPOSED_MATCH", {}).get("count", 0)
@@ -528,6 +533,8 @@ def register_tools(app, service: ReconciliationService) -> None:
                 "match_count": len(matches),
                 "narrative": narrative,
             }
+        except FxRateError as exc:
+            return tool_error(str(exc), code="fx_rate_unavailable")
         finally:
             cx.close()
 

@@ -1149,6 +1149,8 @@ def recon_run() -> None:
         f"    requires approval:  {len(result.requires_approval)}\n"
         f"    GLs unmatched:      {len(result.exceptions)}"
     )
+    for entry_id, reason in result.fx_errors.items():
+        console.print(f"    {entry_id}: {reason}", markup=False)
     if result.requires_approval:
         console.print("\n[bold]Awaiting approval[/bold]")
         table = Table()
