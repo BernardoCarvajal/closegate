@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from closegate_policy.anomalies import (
     AnomalySeverity,
     DetectorContext,
@@ -205,6 +206,16 @@ def test_fat_finger_catches_amount_just_below_threshold():
     assert len(out) == 1
     assert out[0].signal == "ROUND_FAT_FINGER"
     assert out[0].severity == AnomalySeverity.MEDIUM
+
+
+@pytest.mark.parametrize("currency", ["EUR", "USD"])
+def test_fat_finger_explanation_uses_entry_currency(currency):
+    entry = _entry(amount="9950.00", currency=currency)
+    (signal,) = detect_round_fat_finger([entry], _ctx(threshold="10000"))
+
+    assert f"9950.00 {currency}" in signal.explanation
+    assert "materiality threshold of 10000." in signal.explanation
+    assert "$" not in signal.explanation
 
 
 def test_fat_finger_ignores_above_threshold():

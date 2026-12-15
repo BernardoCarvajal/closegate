@@ -258,8 +258,8 @@ def detect_round_fat_finger(
                     signal="ROUND_FAT_FINGER",
                     severity=AnomalySeverity.MEDIUM,
                     explanation=(
-                        f"Amount ${amt} is within 1% of the materiality "
-                        f"threshold ${threshold}. Fat-finger errors and "
+                        f"Amount {amt} {e.currency} is within 1% of the materiality "
+                        f"threshold of {threshold}. Fat-finger errors and "
                         f"deliberate threshold-evasion both look like this — "
                         f"confirm the amount with the source document."
                     ),

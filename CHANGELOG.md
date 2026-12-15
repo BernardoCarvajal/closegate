@@ -54,6 +54,10 @@ All notable changes to closegate are documented here. The format follows [Keep a
   `matching_spec.json` rather than `policy.yaml`, and `llm:` actors are not yet routed
   to a human above materiality.
 
+### Fixed
+
+- `ROUND_FAT_FINGER` explanations now show the entry's currency code and leave the materiality threshold unlabelled (#44).
+
 ### Migration: neul-labs to esploro-group
 
 The repository moved to `github.com/esploro-group/closegate`. Release workflows now
