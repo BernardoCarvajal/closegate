@@ -52,9 +52,16 @@ fx_rates:
 
 ## `EcbDailyRatesAdapter`
 
-Fetches the ECB's daily reference rates XML feed
-(`https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml`).
-Lazy-loads on first `get_rate` call, caches for 24 hours.
+The first conversion loads the [ECB's 90-day history](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml).
+An earlier request loads the [full history](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml).
+The cache lasts 24 hours by default.
+
+For a conversion, the adapter selects the latest publication on or before
+`as_of`. Both legs of a cross rate come from that publication. The returned
+`FxRate.as_of` records the publication date. A future request (UTC), a date
+before the first publication, a missing currency, or a gap greater than
+`max_gap_days` (default 4 calendar days) raises `FxRateError`. The same gap
+limit applies if a refresh fails and the adapter uses its cached history.
 
 - **Use case:** Live multi-currency without a paid API key. Public
   feed, no auth.

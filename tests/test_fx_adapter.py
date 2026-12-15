@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from closegate_policy.clock import fake_now
 from closegate_policy.fx import (
     AdapterHealth,
     EcbDailyRatesAdapter,
@@ -15,7 +16,6 @@ from closegate_policy.fx import (
     FxRateAdapter,
     FxRateError,
     OpenExchangeRatesAdapter,
-    _parse_ecb_xml,
     configure_fixed_rates,
     get_fx_adapter,
     register_fx_adapter,
@@ -108,74 +108,94 @@ _FAKE_ECB_XML = """<?xml version="1.0" encoding="UTF-8"?>
     <gesmes:name>European Central Bank</gesmes:name>
   </gesmes:Sender>
   <Cube>
-    <Cube time="2026-05-22">
+    <Cube time="2026-04-07">
       <Cube currency="USD" rate="1.0843"/>
-      <Cube currency="GBP" rate="0.8521"/>
       <Cube currency="JPY" rate="170.45"/>
-      <Cube currency="INR" rate="90.10"/>
-      <Cube currency="AUD" rate="1.6420"/>
+    </Cube>
+    <Cube time="2026-04-01">
+      <Cube currency="USD" rate="1.10"/>
+    </Cube>
+    <Cube time="2026-04-02">
+      <Cube currency="USD" rate="1.20"/>
+      <Cube currency="GBP" rate="0.80"/>
     </Cube>
   </Cube>
 </gesmes:Envelope>
 """
 
 
-def test_ecb_xml_parse_extracts_rates():
-    as_of, rates = _parse_ecb_xml(_FAKE_ECB_XML)
-    assert as_of == date(2026, 5, 22)
-    assert rates["USD"] == Decimal("1.0843")
-    assert rates["JPY"] == Decimal("170.45")
-    assert len(rates) == 5
+@pytest.fixture
+def ecb_feed():
+    # Synthetic quotes on either side of the 2026 Easter break, deliberately unsorted.
+    with fake_now(datetime(2026, 4, 15, tzinfo=UTC)), patch("httpx.get") as get:
+        get.return_value.text = _FAKE_ECB_XML
+        yield get
 
 
-def test_ecb_get_rate_eur_to_usd_uses_direct_rate():
-    a = EcbDailyRatesAdapter()
-    # Seed the cache directly to avoid HTTP.
-    a._cache_eur_rates = {
-        "USD": Decimal("1.0843"),
-        "JPY": Decimal("170.45"),
-    }
-    a._cache_as_of = date(2026, 5, 22)
-    from datetime import datetime
-
-    a._cache_loaded_at = datetime.now(UTC)
-    rate = a.get_rate("EUR", "USD", date(2026, 5, 22))
-    assert rate.rate == Decimal("1.0843")
+def test_ecb_refresh_failure_still_enforces_gap(ecb_feed):
+    adapter = EcbDailyRatesAdapter(ttl_seconds=0)
+    adapter.get_rate("EUR", "USD", date(2026, 4, 7))
+    ecb_feed.side_effect = OSError("network down")
+    assert adapter.get_rate("EUR", "USD", date(2026, 4, 8)).as_of == date(2026, 4, 7)
+    with pytest.raises(FxRateError, match="more than 4 days"):
+        adapter.get_rate("EUR", "USD", date(2026, 4, 12))
 
 
-def test_ecb_cross_rate_via_eur():
-    """USD→JPY derives via (EUR/JPY) / (EUR/USD)."""
-    a = EcbDailyRatesAdapter()
-    a._cache_eur_rates = {
-        "USD": Decimal("1.0843"),
-        "JPY": Decimal("170.45"),
-    }
-    a._cache_as_of = date(2026, 5, 22)
-    from datetime import datetime
-
-    a._cache_loaded_at = datetime.now(UTC)
-    rate = a.get_rate("USD", "JPY", date(2026, 5, 22))
-    assert rate.rate == Decimal("170.45") / Decimal("1.0843")
+@pytest.mark.parametrize("day", [2, 3, 4, 6])
+def test_ecb_uses_last_publication_on_or_before_request(ecb_feed, day):
+    rate = EcbDailyRatesAdapter().get_rate("EUR", "USD", date(2026, 4, day))
+    assert rate.rate == Decimal("1.20")
+    assert rate.as_of == date(2026, 4, 2)
 
 
-def test_ecb_unknown_currency_raises():
-    a = EcbDailyRatesAdapter()
-    a._cache_eur_rates = {"USD": Decimal("1.0843")}
-    a._cache_as_of = date(2026, 5, 22)
-    from datetime import datetime
-
-    a._cache_loaded_at = datetime.now(UTC)
+def test_ecb_cross_rate_uses_one_publication(ecb_feed):
+    adapter = EcbDailyRatesAdapter()
+    rate = adapter.get_rate("GBP", "USD", date(2026, 4, 4))
+    assert rate.rate == Decimal("1.5")
+    assert rate.as_of == date(2026, 4, 2)
+    assert adapter.get_rate("USD", "JPY", date(2026, 4, 7)).rate == Decimal("170.45") / Decimal(
+        "1.0843"
+    )
     with pytest.raises(FxRateError, match="does not publish"):
-        a.get_rate("EUR", "BTC", date(2026, 5, 22))
+        adapter.get_rate("GBP", "USD", date(2026, 4, 1))
+    assert ecb_feed.call_count == 1
 
 
-def test_ecb_cold_cache_fetch_fails_propagates():
+def test_ecb_future_date_rejected_before_fetch(ecb_feed):
+    with pytest.raises(FxRateError, match="future"):
+        EcbDailyRatesAdapter().get_rate("EUR", "USD", date(2026, 4, 16))
+    ecb_feed.assert_not_called()
+
+
+def test_ecb_rejects_stale_publication(ecb_feed):
+    with pytest.raises(FxRateError):
+        EcbDailyRatesAdapter().get_rate("EUR", "USD", date(2026, 4, 12))
+    with pytest.raises(FxRateError):
+        EcbDailyRatesAdapter(max_gap_days=3).get_rate("EUR", "USD", date(2026, 4, 6))
+
+
+def test_ecb_loads_full_history_only_for_older_dates(ecb_feed):
+    adapter = EcbDailyRatesAdapter()
+    older = _FAKE_ECB_XML.replace("2026-04-01", "2025-01-03")
+    adapter.get_rate("EUR", "USD", date(2026, 4, 2))
+    ecb_feed.return_value.text = older
+    rate = adapter.get_rate("EUR", "USD", date(2025, 1, 4))
+    assert rate.as_of == date(2025, 1, 3)
+    assert adapter.get_rate("EUR", "USD", date(2026, 4, 2)).rate == Decimal("1.20")
+    with pytest.raises(FxRateError):
+        adapter.get_rate("EUR", "USD", date(1990, 1, 1))
+    assert [call.args[0].split("/")[-1] for call in ecb_feed.call_args_list] == [
+        "eurofxref-hist-90d.xml",
+        "eurofxref-hist.xml",
+    ]
+
+
+def test_ecb_cold_cache_fetch_fails_propagates(ecb_feed):
     """First call with no cache + HTTP failure raises FxRateError."""
     a = EcbDailyRatesAdapter()
-    with patch("httpx.get") as mock_get:
-        mock_get.side_effect = OSError("network down")
-        with pytest.raises(FxRateError, match="ECB feed unreachable"):
-            a.get_rate("EUR", "USD", date(2026, 5, 22))
+    ecb_feed.side_effect = OSError("network down")
+    with pytest.raises(FxRateError, match="ECB feed unreachable"):
+        a.get_rate("EUR", "USD", date(2026, 4, 7))
 
 
 # --- OpenExchangeRatesAdapter (scaffold) -----------------------------------

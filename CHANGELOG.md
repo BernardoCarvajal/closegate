@@ -56,6 +56,7 @@ All notable changes to closegate are documented here. The format follows [Keep a
 
 ### Fixed
 
+- ECB conversions now use the latest publication on or before the requested date and reject gaps over four days by default (#47).
 - `ROUND_FAT_FINGER` explanations now show the entry's currency code and leave the materiality threshold unlabelled (#44).
 
 ### Migration: neul-labs to esploro-group

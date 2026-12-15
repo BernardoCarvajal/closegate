@@ -49,8 +49,14 @@ auditors can reconstruct what rate source applied on what day.
 | Adapter | Source | Cost | Use case |
 |---|---|---|---|
 | `FixedRateAdapter` *(default)* | Per-pair table in `policy.yaml`'s `fx_rates:` block | $0, offline | Tests, eval, air-gapped, controller-managed-daily-rates pattern |
-| `EcbDailyRatesAdapter` | [ECB daily reference rates](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml) | $0 (public) | Most pilots — accurate, no API key, ~30 currencies |
+| `EcbDailyRatesAdapter` | [ECB daily reference rates](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml) | $0 (public) | Most pilots — accurate, no API key, ~30 currencies |
 | `OpenExchangeRatesAdapter` | openexchangerates.org | Paid | Real-time / historical rates with minute granularity |
+
+For a weekend close, the ECB adapter uses the last rate published on or
+before the closing date. For example, if Friday was a holiday, a Saturday
+close can use Thursday's rate. The result records Thursday as the rate date.
+Both currencies must have quotes for that day. A gap of more than four
+calendar days raises an error by default.
 
 Switch via env:
 

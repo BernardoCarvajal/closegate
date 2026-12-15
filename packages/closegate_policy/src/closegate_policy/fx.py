@@ -34,9 +34,11 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
+
+from .clock import gate_now_utc
 
 logger = logging.getLogger("closegate_policy.fx")
 
@@ -199,7 +201,7 @@ class FixedRateAdapter:
 class EcbDailyRatesAdapter:
     """ECB euro foreign exchange reference rates — free public XML feed.
 
-    Source: https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml
+    Source: https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml
     Updated once per business day at ~16:00 CET. All rates quoted with
     EUR as base; cross-rates derived locally.
 
@@ -211,20 +213,22 @@ class EcbDailyRatesAdapter:
       not shared across replicas; production-multi-replica deployments
       should cache to disk or use the paid adapter)
 
-    On first use, fetches + parses the XML, caches it in-process for
-    24 hours. Falls back to ``FxRateError`` if the feed is unreachable
-    AND the cache is cold or stale beyond the configured TTL.
+    Cache recent publications for 24 hours. Load the full history on
+    demand for earlier dates. A warm cache can survive a refresh failure,
+    but the publication must still be within max_gap_days of the request.
     """
 
     name: str = "ecb_daily"
     ttl_seconds: int = 24 * 60 * 60
     timeout_seconds: float = 10.0
+    max_gap_days: int = 4
 
     _cache_loaded_at: datetime | None = field(default=None, init=False, repr=False)
-    _cache_as_of: date | None = field(default=None, init=False, repr=False)
-    _cache_eur_rates: dict[str, Decimal] = field(default_factory=dict, init=False, repr=False)
+    _history: dict[date, dict[str, Decimal]] = field(default_factory=dict, init=False, repr=False)
+    _full_history: bool = field(default=False, init=False, repr=False)
 
-    ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+    ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml"
+    ECB_HISTORY_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml"
 
     def get_rate(
         self,
@@ -232,58 +236,57 @@ class EcbDailyRatesAdapter:
         to_currency: str,
         as_of: date,
     ) -> FxRate:
+        if as_of > gate_now_utc().date():
+            raise FxRateError(f"Cannot request a future ECB rate for {as_of}")
         src = from_currency.upper()
         dst = to_currency.upper()
         if src == dst:
             return FxRate(src, dst, Decimal("1"), as_of, self.name)
 
-        self._ensure_cache()
-        if self._cache_as_of is None:
-            raise FxRateError("ECB cache empty; upstream may be unreachable")
-
-        # Derive cross-rate via EUR as common base. EUR/X is in the cache;
-        # X/EUR is the inverse; X/Y = (EUR/Y) / (EUR/X).
-        eur_to_src = self._rate_from_eur(src)
-        eur_to_dst = self._rate_from_eur(dst)
-        rate = eur_to_dst / eur_to_src
-        return FxRate(src, dst, rate, self._cache_as_of, self.name)
-
-    def _rate_from_eur(self, currency: str) -> Decimal:
-        if currency == "EUR":
-            return Decimal("1")
-        if currency not in self._cache_eur_rates:
+        self._ensure_cache(as_of)
+        published = max((day for day in self._history if day <= as_of), default=None)
+        if published is None:
+            raise FxRateError(f"No ECB publication on or before {as_of}")
+        if (as_of - published).days > self.max_gap_days:
             raise FxRateError(
-                f"ECB feed does not publish a rate for {currency}. "
-                "List of covered currencies: "
-                "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html"
+                f"ECB publication {published} is more than {self.max_gap_days} days before {as_of}"
             )
-        return self._cache_eur_rates[currency]
 
-    def _ensure_cache(self) -> None:
-        from datetime import datetime
+        rates = self._history[published]
+        for currency in (src, dst):
+            if currency not in rates:
+                raise FxRateError(f"ECB feed does not publish a rate for {currency} on {published}")
+        return FxRate(src, dst, rates[dst] / rates[src], published, self.name)
 
-        if self._cache_loaded_at is not None:
-            age = (datetime.now(UTC) - self._cache_loaded_at).total_seconds()
-            if age < self.ttl_seconds:
-                return
-
+    def _fetch(self, url: str) -> dict[date, dict[str, Decimal]]:
         try:
             import httpx
 
-            resp = httpx.get(self.ECB_URL, timeout=self.timeout_seconds)
+            resp = httpx.get(url, timeout=self.timeout_seconds)
             resp.raise_for_status()
-            as_of, rates = _parse_ecb_xml(resp.text)
-        except Exception as exc:  # network or parse error
-            logger.warning("ECB feed fetch failed: %s", exc)
-            if self._cache_loaded_at is None:
-                # Cold cache — propagate as a rate error.
-                raise FxRateError(f"ECB feed unreachable: {exc}") from exc
-            # Warm cache — keep using stale data with a logged warning.
-            return
+            return _parse_ecb_xml(resp.text)
+        except Exception as exc:
+            raise FxRateError(f"ECB feed unreachable: {exc}") from exc
 
-        self._cache_as_of = as_of
-        self._cache_eur_rates = rates
-        self._cache_loaded_at = datetime.now(UTC)
+    def _ensure_cache(self, as_of: date) -> None:
+        now = gate_now_utc()
+        if (
+            self._cache_loaded_at is None
+            or (now - self._cache_loaded_at).total_seconds() >= self.ttl_seconds
+        ):
+            try:
+                self._history = self._fetch(self.ECB_URL)
+            except FxRateError as exc:
+                if not self._history:
+                    raise
+                logger.warning("Using cached ECB publications: %s", exc)
+            else:
+                self._cache_loaded_at = now
+                self._full_history = False
+
+        if not self._full_history and as_of < min(self._history):
+            self._history = self._fetch(self.ECB_HISTORY_URL) | self._history
+            self._full_history = True
 
     def health(self) -> AdapterHealth:
 
@@ -301,35 +304,24 @@ class EcbDailyRatesAdapter:
         )
 
 
-def _parse_ecb_xml(xml_text: str) -> tuple[date, dict[str, Decimal]]:
-    """Parse the ECB daily reference XML.
-
-    Format (abbreviated):
-        <gesmes:Envelope xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
-          <Cube>
-            <Cube time="2026-05-22">
-              <Cube currency="USD" rate="1.0843"/>
-              <Cube currency="GBP" rate="0.8521"/>
-              ...
-            </Cube>
-          </Cube>
-        </gesmes:Envelope>
-    """
+def _parse_ecb_xml(xml_text: str) -> dict[date, dict[str, Decimal]]:
+    """Index the ECB's EUR-based quotes by publication date, independent of feed order."""
     import xml.etree.ElementTree as ET
 
     root = ET.fromstring(xml_text)
     ns = {"ecb": "http://www.ecb.int/vocabulary/2002-08-01/eurofxref"}
-    inner = root.find("ecb:Cube/ecb:Cube", ns)
-    if inner is None or inner.get("time") is None:
+    history = {}
+    for day in root.findall("ecb:Cube/ecb:Cube[@time]", ns):
+        rates = {"EUR": Decimal("1")}
+        for cube in day.findall("ecb:Cube", ns):
+            currency = cube.get("currency")
+            rate = cube.get("rate")
+            if currency and rate:
+                rates[currency.upper()] = Decimal(rate)
+        history[date.fromisoformat(day.attrib["time"])] = rates
+    if not history:
         raise FxRateError("ECB XML missing the dated Cube element")
-    as_of = date.fromisoformat(inner.get("time"))  # type: ignore[arg-type]
-    rates: dict[str, Decimal] = {}
-    for cube in inner.findall("ecb:Cube", ns):
-        currency = cube.get("currency")
-        rate = cube.get("rate")
-        if currency and rate:
-            rates[currency.upper()] = Decimal(rate)
-    return as_of, rates
+    return history
 
 
 @dataclass
